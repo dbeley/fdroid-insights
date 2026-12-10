@@ -5,6 +5,7 @@ plus d'une heure (le job est alors tué par son timeout).
 """
 
 import faulthandler
+import os
 import runpy
 import sys
 import threading
@@ -28,5 +29,6 @@ if __name__ == "__main__":
     # Piles complètes de tous les threads, toutes les 5 minutes.
     faulthandler.dump_traceback_later(DUMP_EVERY_SECONDS, repeat=True, exit=False)
     threading.Thread(target=progress_watchdog, daemon=True).start()
+    sys.path.insert(0, os.getcwd())
     sys.argv = ["fdroid_data_exporter.py"]
     runpy.run_path("fdroid_data_exporter.py", run_name="__main__")

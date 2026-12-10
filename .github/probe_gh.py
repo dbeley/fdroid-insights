@@ -1,40 +1,94 @@
-"""Sonde le quota GitHub d'un run Actions : 400 requêtes séquentielles puis 400 à 5 threads."""
-import os, time, threading, collections, requests
+"""Reproduit la charge réelle de l'export : ~4000 dépôts GitHub *distincts*.
+
+Objectif : voir ce que GitHub renvoie quand l'export réel bloque (le job
+s'arrête net après quelques centaines de dépôts puis reprend à l'heure pile).
+On tape l'API en direct, sans PyGithub, pour ne pas masquer les retries.
+"""
+
+import collections
+import os
+import sys
+import threading
+import time
+
+import requests
 
 TOKEN = os.environ["GITHUB_TOKEN"]
-URL = "https://api.github.com/repos/dbeley/fdroid-insights"
-S = requests.Session()
-S.headers.update({"Authorization": f"Bearer {TOKEN}", "Accept": "application/vnd.github+json"})
+WORKERS = 20
+REPOS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "repos.txt")
 
-def one():
-    r = S.get(URL, timeout=30)
-    return r.status_code, r.headers.get("x-ratelimit-remaining"), r.headers.get("retry-after"), r.text[:120]
+repos = [line.strip() for line in open(REPOS_FILE) if line.strip()]
+print(f"{len(repos)} dépôts à interroger, {WORKERS} threads", flush=True)
 
-def report(label, results):
-    codes = collections.Counter(c for c, *_ in results)
-    rem = [r for _, r, _, _ in results if r is not None]
-    print(f"{label}: codes={dict(codes)} remaining={rem[0] if rem else '?'}->{rem[-1] if rem else '?'}", flush=True)
-    for c, r, ra, body in results:
-        if c >= 400:
-            print(f"  FAIL {c} remaining={r} retry-after={ra} body={body}", flush=True)
-            break
-
-start = time.time()
-results = [one() for _ in range(400)]
-report(f"400 sequentiel en {time.time()-start:.1f}s", results)
-
+statuses = collections.Counter()
+failures = []
 lock = threading.Lock()
-results = []
-def worker(_):
-    res = one()
+session = requests.Session()
+session.headers.update(
+    {
+        "Authorization": f"Bearer {TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "fdroid-insights-probe",
+    }
+)
+
+
+def rate_limit() -> dict:
+    return requests.get(
+        "https://api.github.com/rate_limit", headers=session.headers, timeout=30
+    ).json()["resources"]["core"]
+
+
+def fetch(repo_name: str) -> None:
+    try:
+        response = session.get(
+            f"https://api.github.com/repos/{repo_name}", timeout=30
+        )
+        code = response.status_code
+        remaining = response.headers.get("x-ratelimit-remaining")
+        retry_after = response.headers.get("retry-after")
+        reset = response.headers.get("x-ratelimit-reset")
+    except Exception as error:  # noqa: BLE001
+        code, remaining, retry_after, reset = f"EXC {type(error).__name__}", None, None, None
+        response = None
     with lock:
-        results.append(res)
+        statuses[code] += 1
+        if code != 200 and len(failures) < 10:
+            failures.append(
+                {
+                    "repo": repo_name,
+                    "status": code,
+                    "remaining": remaining,
+                    "retry_after": retry_after,
+                    "reset": reset,
+                    "body": (response.text[:200] if response is not None else ""),
+                }
+            )
+            print(
+                f"  FAIL {repo_name}: status={code} remaining={remaining} "
+                f"retry_after={retry_after} reset={reset} "
+                f"body={(response.text[:120] if response is not None else '')}",
+                flush=True,
+            )
 
+
+before = rate_limit()
+print("quota avant:", before, flush=True)
 start = time.time()
-threads = [threading.Thread(target=worker, args=(i,)) for i in range(400)]
-for t in threads: t.start()
-for t in threads: t.join()
-report(f"400 concurrents en {time.time()-start:.1f}s", results)
 
-r = requests.get("https://api.github.com/rate_limit", headers=S.headers, timeout=30).json()
-print("final:", r["resources"]["core"], flush=True)
+threads = []
+for repo_name in repos:
+    thread = threading.Thread(target=fetch, args=(repo_name,))
+    thread.start()
+    threads.append(thread)
+    while sum(1 for t in threads if t.is_alive()) >= WORKERS:
+        time.sleep(0.01)
+for thread in threads:
+    thread.join()
+
+elapsed = time.time() - start
+print(f"terminé en {elapsed:.0f}s ({len(repos) / elapsed:.1f} req/s)", flush=True)
+print("codes:", dict(statuses), flush=True)
+print("échecs:", failures, flush=True)
+print("quota après:", rate_limit(), flush=True)
+sys.exit(0 if set(statuses) <= {200} else 1)

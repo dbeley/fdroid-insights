@@ -1,9 +1,9 @@
 import json
 import logging
 import os
+import queue
 import threading
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
-from concurrent.futures import as_completed
+import time
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -13,10 +13,11 @@ from urllib3.util.retry import Retry
 
 import stats_cache
 from utils import (
+    GithubQuotaExhausted,
     get_codeberg_repository_data,
-    get_core_rate_limit,
-    get_github_repository_data,
+    get_github_repositories_data,
     get_gitlab_repository_data,
+    get_graphql_rate_limit,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s :: %(message)s")
@@ -28,10 +29,9 @@ logger = logging.getLogger(__name__)
 # dataset (for instance after a change in the F-Droid metadata format).
 MAX_UNEXPECTED_ERROR_RATIO = 0.01
 
-# Every app costs one HTTP request and the export is I/O bound: a full pass is
-# ~4,000 repositories, which took hours when they were fetched one at a time.
-# 10 threads bring that down to a couple of minutes (the API serves >70 req/s).
-MAX_WORKERS = 10
+# GitHub repositories are fetched in GraphQL batches (~40 requests for the
+# whole catalogue); the other forges are queried one by one, with a small pool.
+MAX_WORKERS = 6
 API_TIMEOUT_SECONDS = 15
 STATS_CACHE_FILE = "repository_stats_cache.json"
 
@@ -40,18 +40,25 @@ STATS_CACHE_FILE = "repository_stats_cache.json"
 # within the same week.
 STATS_CACHE_TTL_DAYS = 7
 
-# GitHub allows 5,000 requests/hour for the Actions token. Keep a margin, so a
-# re-dispatched run still has quota left: past that point apps keep their
-# cached statistics instead of the export failing or stalling.
+# GitHub allows 5,000 GraphQL points/hour (1 point per repository). Keep a
+# margin, so a re-dispatched run still has quota left: past that point apps
+# keep their cached statistics instead of the export failing.
 GITHUB_QUOTA_RESERVE = 200
 
-# Hard deadline for the lookup phase. Third-party APIs (GitLab, Codeberg) can
-# hang for the whole request timeout, which is how 800 lookups once took half
-# an hour: whatever is not fetched by then is published from the cache, and the
-# next run picks it up.
-MAX_FETCH_SECONDS = 420
+# Hard deadline for the non-GitHub lookups. GitLab/Codeberg can hang (DNS or
+# throttling on shared runner IPs): whatever is not fetched by then is
+# published from the cache, and the next run picks it up. The workers are
+# daemon threads, so a request still in flight cannot hold the job open.
+MAX_FETCH_SECONDS = 120
+
+# A forge that answers slower than this is not worth waiting for: after a few
+# slow calls it is skipped for the rest of the run.
+SLOW_CALL_SECONDS = 5
+MAX_SLOW_CALLS = 3
 
 _thread_local = threading.local()
+_slow_calls = {}
+_slow_calls_lock = threading.Lock()
 
 
 def _repository_apis() -> dict:
@@ -177,18 +184,18 @@ def _github_budget(planned: list[tuple]) -> list[tuple]:
     if not github_planned:
         return planned
     try:
-        core = get_core_rate_limit(_repository_apis()["github.com"])
+        graphql = get_graphql_rate_limit(_repository_apis()["github.com"])
     except Exception as error:  # noqa: BLE001
         logger.warning("Could not read the GitHub rate limit (%s).", error)
         return planned
-    budget = max(0, core.remaining - GITHUB_QUOTA_RESERVE)
+    budget = max(0, graphql.remaining - GITHUB_QUOTA_RESERVE)
     if len(github_planned) <= budget:
         return planned
     logger.warning(
-        "GitHub quota: %s/%s requests left, refreshing %s of %s repositories "
+        "GitHub quota: %s/%s points left, refreshing %s of %s repositories "
         "this run; the others keep their cached statistics.",
-        core.remaining,
-        core.limit,
+        graphql.remaining,
+        graphql.limit,
         budget,
         len(github_planned),
     )
@@ -198,13 +205,66 @@ def _github_budget(planned: list[tuple]) -> list[tuple]:
     return [job for job in planned if job[1] != "github.com" or job[0] in allowed]
 
 
-def _fetch(job: tuple) -> tuple[str, dict]:
+def _refresh_github(jobs: list[tuple], cache: dict, now) -> int:
+    """Refresh every GitHub repository with a handful of batched queries."""
+    names = [job[2] for job in jobs]
+    if not names:
+        return 0
+    token = os.environ.get("GITHUB_TOKEN", "")
+    if not token:
+        logger.warning("GITHUB_TOKEN is not set, skipping the GitHub lookups.")
+        return 0
+    try:
+        stats_by_name = get_github_repositories_data(token, names)
+    except GithubQuotaExhausted as error:
+        logger.warning(
+            "GitHub quota exhausted, the remaining repositories keep their "
+            "cached statistics (%s).",
+            error,
+        )
+        return 0
+    for repository_name, stats in stats_by_name.items():
+        stats_cache.put(cache, f"github.com/{repository_name}", stats, now=now)
+    unreadable = len(names) - len(stats_by_name)
+    if unreadable:
+        logger.warning(
+            "%s/%s GitHub repositories could not be read (blocked or deleted).",
+            unreadable,
+            len(names),
+        )
+    return len(stats_by_name)
+
+
+def _is_domain_disabled(domain: str) -> bool:
+    with _slow_calls_lock:
+        return _slow_calls.get(domain, 0) >= MAX_SLOW_CALLS
+
+
+def _record_call_duration(domain: str, seconds: float) -> None:
+    if seconds <= SLOW_CALL_SECONDS:
+        return
+    with _slow_calls_lock:
+        count = _slow_calls.get(domain, 0) + 1
+        _slow_calls[domain] = count
+        disabled = count == MAX_SLOW_CALLS
+    if disabled:
+        logger.warning(
+            "%s answered in more than %ss on %s calls, skipping it for the "
+            "rest of the run.",
+            domain,
+            SLOW_CALL_SECONDS,
+            MAX_SLOW_CALLS,
+        )
+
+
+def _fetch_other_forge(job: tuple) -> dict:
     key, repository_domain, repository_name = job
+    if _is_domain_disabled(repository_domain):
+        return {}
     apis = _repository_apis()
+    started = time.monotonic()
     try:
         match repository_domain:
-            case "github.com":
-                stats = get_github_repository_data(apis["github.com"], repository_name)
             case "gitlab.com":
                 stats = get_gitlab_repository_data(apis["gitlab.com"], repository_name)
             case "invent.kde.org":
@@ -225,8 +285,52 @@ def _fetch(job: tuple) -> tuple[str, dict]:
             type(error).__name__,
             error,
         )
-        return key, {}
-    return key, stats
+        return {}
+    _record_call_duration(repository_domain, time.monotonic() - started)
+    return stats
+
+
+def _refresh_other_forges(jobs: list[tuple], cache: dict, now) -> int:
+    """Refresh the other forges in daemon threads, within a hard deadline."""
+    if not jobs:
+        return 0
+    pending = queue.Queue()
+    for job in jobs:
+        pending.put(job)
+    refreshed = []
+    lock = threading.Lock()
+
+    def worker() -> None:
+        while True:
+            try:
+                job = pending.get_nowait()
+            except queue.Empty:
+                return
+            stats = _fetch_other_forge(job)
+            with lock:
+                refreshed.append((job[0], stats))
+
+    threads = [threading.Thread(target=worker, daemon=True) for _ in range(MAX_WORKERS)]
+    for thread in threads:
+        thread.start()
+    deadline = time.monotonic() + MAX_FETCH_SECONDS
+    for thread in threads:
+        thread.join(max(0.0, deadline - time.monotonic()))
+
+    with lock:
+        done = list(refreshed)
+    if len(done) < len(jobs):
+        logger.warning(
+            "Lookup deadline (%ss) reached: %s of %s repositories on other "
+            "forges were refreshed, the rest keeps its cached statistics.",
+            MAX_FETCH_SECONDS,
+            len(done),
+            len(jobs),
+        )
+    for key, stats in done:
+        if stats:
+            stats_cache.put(cache, key, stats, now=now)
+    return len(done)
 
 
 def main() -> None:
@@ -253,40 +357,24 @@ def main() -> None:
     cache = stats_cache.load(STATS_CACHE_FILE)
     now = datetime.now(timezone.utc)
     planned = _github_budget(_lookups_by_priority(parsed, cache, now))
+    github_jobs = [job for job in planned if job[1] == "github.com"]
+    other_jobs = [job for job in planned if job[1] != "github.com"]
     logger.info(
-        "%s repositories to refresh (%s apps, %s served from the cache).",
+        "%s repositories to refresh (%s apps, %s GitHub in batches, %s on other "
+        "forges, %s served from the cache).",
         len(planned),
         total_apps,
+        len(github_jobs),
+        len(other_jobs),
         len({app["key"] for app in parsed if app["key"]}) - len(planned),
     )
 
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        futures = {pool.submit(_fetch, job): job for job in planned}
-        refreshed = 0
-        try:
-            for future in as_completed(futures, timeout=MAX_FETCH_SECONDS):
-                key, stats = future.result()
-                refreshed += 1
-                if stats:
-                    stats_cache.put(cache, key, stats, now=now)
-                if refreshed % 100 == 0:
-                    logger.info(
-                        "[%s/%s] repositories refreshed", refreshed, len(planned)
-                    )
-        except FuturesTimeout:
-            logger.warning(
-                "Lookup deadline (%ss) reached: publishing %s of %s repositories, "
-                "the rest keeps its cached statistics.",
-                MAX_FETCH_SECONDS,
-                refreshed,
-                len(planned),
-            )
-            for future in futures:
-                future.cancel()
-        logger.info("[%s/%s] repositories refreshed", refreshed, len(planned))
+    refreshed = _refresh_github(github_jobs, cache, now)
+    refreshed += _refresh_other_forges(other_jobs, cache, now)
 
     # Saved before the export is written: what was fetched is still valid.
     stats_cache.save(STATS_CACHE_FILE, cache)
+    logger.info("%s/%s repositories refreshed.", refreshed, len(planned))
 
     list_data = []
     for app in parsed:

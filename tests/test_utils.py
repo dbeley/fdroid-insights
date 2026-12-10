@@ -6,6 +6,7 @@ exception and abort the whole export, leaving the published data stale. Every
 failing repository must now be skipped instead.
 """
 
+import json
 import logging
 from unittest.mock import MagicMock, patch
 
@@ -150,3 +151,62 @@ def test_codeberg_http_error_is_skipped(status):
 def test_codeberg_network_error_is_skipped():
     with patch("utils.requests.get", side_effect=requests.exceptions.ConnectionError):
         assert get_codeberg_repository_data("someone/project") == {}
+
+
+# --- GitHub GraphQL batches -------------------------------------------------
+
+
+def graphql_response(payload, status_code=200):
+    response = MagicMock(status_code=status_code, text=json.dumps(payload))
+    response.json.return_value = payload
+    return response
+
+
+def test_graphql_query_maps_each_repository_to_an_alias():
+    query, aliases = utils._graphql_query(["owner/repo", 'weird/na"me'])
+
+    assert aliases == {"r0": "owner/repo", "r1": 'weird/na"me'}
+    assert 'r0: repository(owner: "owner", name: "repo")' in query
+    assert "stargazerCount" in query and "forkCount" in query
+
+
+def test_graphql_batch_reads_every_alias_and_skips_missing_ones():
+    payload = {"data": {"r0": {"stargazerCount": 10, "forkCount": 2}, "r1": None}}
+
+    with patch("utils.requests.post", return_value=graphql_response(payload)):
+        stats = utils._query_github_batch("token", ["a/b", "blocked/repo"])
+
+    assert stats == {"a/b": {"repository_stars_count": 10, "repository_forks_count": 2}}
+
+
+def test_graphql_batch_raises_when_the_quota_is_exhausted():
+    with patch("utils.requests.post", return_value=graphql_response({}, 403)):
+        with pytest.raises(utils.GithubQuotaExhausted):
+            utils._query_github_batch("token", ["a/b"])
+
+
+def test_graphql_batch_survives_a_server_error(caplog):
+    with patch("utils.requests.post", return_value=graphql_response({}, 502)):
+        with caplog.at_level(logging.WARNING):
+            assert utils._query_github_batch("token", ["a/b"]) == {}
+
+    assert "GraphQL batch failed" in caplog.text
+
+
+def test_repositories_are_fetched_in_batches_of_100(monkeypatch):
+    batches = []
+
+    def fake_batch(token, names):
+        batches.append(list(names))
+        return {
+            name: {"repository_stars_count": 1, "repository_forks_count": 0}
+            for name in names
+        }
+
+    monkeypatch.setattr(utils, "_query_github_batch", fake_batch)
+    names = [f"owner/repo{index}" for index in range(250)]
+
+    stats = utils.get_github_repositories_data("token", names)
+
+    assert [len(batch) for batch in batches] == [100, 100, 50]
+    assert len(stats) == 250

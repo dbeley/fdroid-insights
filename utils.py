@@ -1,3 +1,4 @@
+import json
 import logging
 import requests
 from github import Github
@@ -20,6 +21,94 @@ logger = logging.getLogger(__name__)
 # skipped instead (its cached statistics are kept), and the next run refreshes
 # it. The quota is also checked before the export starts (fdroid_data_exporter).
 _rate_limit_warned = False
+
+
+# Fetching ~4,000 repositories one by one is what made the weekly export slow:
+# it hammers the REST API, is close to the hourly quota, and PyGithub's retry
+# policy then sleeps until the quota resets. GitHub's GraphQL API returns the
+# stars/forks of 100 repositories per request, so the same catalogue costs ~40
+# requests instead of ~4,000 (1 point per repository, 5,000 points/hour).
+GITHUB_GRAPHQL_URL = "https://api.github.com/graphql"
+GITHUB_BATCH_SIZE = 100
+GITHUB_TIMEOUT_SECONDS = 20
+
+
+class GithubQuotaExhausted(Exception):
+    """The GitHub API refused a request because of the rate limit."""
+
+
+def get_graphql_rate_limit(g: Github):
+    """Return the GraphQL rate limit (1 point per repository fetched)."""
+    rate_limit = g.get_rate_limit()
+    resources = getattr(rate_limit, "resources", None)
+    return resources.graphql if resources is not None else rate_limit.graphql
+
+
+def _graphql_query(repository_names: list[str]) -> tuple[str, dict[str, str]]:
+    """Build one aliased GraphQL query asking for the stars/forks of each repo."""
+    fields = []
+    aliases = {}
+    for index, repository_name in enumerate(repository_names):
+        owner, _, name = repository_name.partition("/")
+        alias = f"r{index}"
+        aliases[alias] = repository_name
+        fields.append(
+            f"{alias}: repository("
+            f"owner: {json.dumps(owner)}, name: {json.dumps(name)}"
+            ") { stargazerCount forkCount }"
+        )
+    return "query { " + " ".join(fields) + " }", aliases
+
+
+def _query_github_batch(token: str, repository_names: list[str]) -> dict[str, dict]:
+    """Fetch one batch; repositories that cannot be read are simply absent."""
+    query, aliases = _graphql_query(repository_names)
+    response = requests.post(
+        GITHUB_GRAPHQL_URL,
+        json={"query": query},
+        headers={
+            "Authorization": f"bearer {token}",
+            "Accept": "application/json",
+            "User-Agent": "fdroid-insights",
+        },
+        timeout=GITHUB_TIMEOUT_SECONDS,
+    )
+    if response.status_code in (401, 403):
+        raise GithubQuotaExhausted(
+            f"HTTP {response.status_code}: {response.text[:200]}"
+        )
+    if response.status_code != 200:
+        logger.warning(
+            "GitHub GraphQL batch failed (HTTP %s), %s repositories not refreshed.",
+            response.status_code,
+            len(repository_names),
+        )
+        return {}
+
+    data = response.json().get("data") or {}
+    stats = {}
+    for alias, repository_name in aliases.items():
+        node = data.get(alias)
+        if not isinstance(node, dict):
+            # Blocked (DMCA), deleted or renamed repository: GraphQL returns
+            # null for that alias, the other aliases of the batch are fine.
+            continue
+        stats[repository_name] = {
+            "repository_stars_count": node.get("stargazerCount"),
+            "repository_forks_count": node.get("forkCount"),
+        }
+    return stats
+
+
+def get_github_repositories_data(
+    token: str, repository_names: list[str]
+) -> dict[str, dict]:
+    """Fetch the stats of many repositories with batched GraphQL queries."""
+    stats = {}
+    for start in range(0, len(repository_names), GITHUB_BATCH_SIZE):
+        end = start + GITHUB_BATCH_SIZE
+        stats.update(_query_github_batch(token, repository_names[start:end]))
+    return stats
 
 
 def get_core_rate_limit(g: Github):

@@ -5,6 +5,7 @@ hourly API quota of an Actions token: the exporter must refresh the most
 useful repositories first and never exceed what the quota can pay for.
 """
 
+import time
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
@@ -25,10 +26,10 @@ def app(repository: str, domain: str = "github.com") -> dict:
     }
 
 
-def core(remaining: int, limit: int = 5000) -> MagicMock:
+def graphql(remaining: int, limit: int = 5000) -> MagicMock:
     return MagicMock(
         get_rate_limit=lambda: MagicMock(
-            resources=MagicMock(core=MagicMock(remaining=remaining, limit=limit))
+            resources=MagicMock(graphql=MagicMock(remaining=remaining, limit=limit))
         )
     )
 
@@ -74,7 +75,7 @@ def test_github_lookups_are_capped_by_the_remaining_quota():
     ]
 
     with patch.object(exporter, "_repository_apis") as apis:
-        apis.return_value = {"github.com": core(remaining=150)}
+        apis.return_value = {"github.com": graphql(remaining=150)}
         capped = exporter._github_budget(planned)
 
     # 150 - 200 reserve: nothing left for GitHub, but GitLab still runs.
@@ -88,7 +89,7 @@ def test_github_lookups_are_kept_when_the_quota_allows_them():
     ]
 
     with patch.object(exporter, "_repository_apis") as apis:
-        apis.return_value = {"github.com": core(remaining=4000)}
+        apis.return_value = {"github.com": graphql(remaining=4000)}
         capped = exporter._github_budget(planned)
 
     assert capped == planned
@@ -165,3 +166,67 @@ def test_parse_app_handles_a_missing_source_code():
 
 def test_parse_app_skips_unusable_metadata():
     assert exporter._parse_app((1, ("com.example.app", {}))) is None
+
+
+def test_refresh_github_stores_the_batch_results(monkeypatch):
+    cache = {}
+    batch_result = {"a/b": {"repository_stars_count": 3, "repository_forks_count": 1}}
+    monkeypatch.setenv("GITHUB_TOKEN", "token")
+    monkeypatch.setattr(
+        exporter,
+        "get_github_repositories_data",
+        lambda token, names: batch_result,
+    )
+
+    refreshed = exporter._refresh_github(
+        [("github.com/a/b", "github.com", "a/b")], cache, NOW
+    )
+
+    assert refreshed == 1
+    assert stats_cache.get(cache, "github.com/a/b") == batch_result["a/b"]
+
+
+def test_refresh_github_stops_when_the_quota_is_exhausted(monkeypatch):
+    def exhausted(token, names):
+        raise exporter.GithubQuotaExhausted("HTTP 403")
+
+    monkeypatch.setenv("GITHUB_TOKEN", "token")
+    monkeypatch.setattr(exporter, "get_github_repositories_data", exhausted)
+
+    assert (
+        exporter._refresh_github([("github.com/a/b", "github.com", "a/b")], {}, NOW)
+        == 0
+    )
+
+
+def test_a_slow_domain_is_disabled_after_several_slow_calls():
+    exporter._slow_calls.clear()
+
+    for _ in range(exporter.MAX_SLOW_CALLS):
+        assert not exporter._is_domain_disabled("slow.example")
+        exporter._record_call_duration("slow.example", exporter.SLOW_CALL_SECONDS + 1)
+
+    assert exporter._is_domain_disabled("slow.example")
+
+
+def test_fast_calls_never_disable_a_domain():
+    exporter._slow_calls.clear()
+
+    for _ in range(10):
+        exporter._record_call_duration("fast.example", 0.01)
+
+    assert not exporter._is_domain_disabled("fast.example")
+
+
+def test_other_forges_stop_at_the_deadline(monkeypatch):
+    exporter._slow_calls.clear()
+    monkeypatch.setattr(exporter, "MAX_FETCH_SECONDS", 0.2)
+
+    def stuck(job):
+        time.sleep(2)
+        return {}
+
+    monkeypatch.setattr(exporter, "_fetch_other_forge", stuck)
+    jobs = [("gitlab.com/a/b", "gitlab.com", "a/b") for _ in range(10)]
+
+    assert exporter._refresh_other_forges(jobs, {}, NOW) == 0

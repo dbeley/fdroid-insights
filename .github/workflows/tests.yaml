@@ -15,7 +15,7 @@ jobs:
         with:
           python-version: '3.10'
       - name: Install dependencies
-        run: pip install requests pygithub python-gitlab pytest
+        run: pip install requests pandas pygithub python-gitlab pytest
       - name: Download latest F-Droid data
         run: curl -sS -O "https://f-droid.org/repo/index-v2.json"
       - name: Debug export with thread dumps

@@ -1,0 +1,17 @@
+name: rate-limit-probe
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Show the rate limit attached to the Actions token
+        run: |
+          curl -s -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            https://api.github.com/rate_limit | jq '{rate, core: .resources.core, graphql: .resources.graphql}'
+          echo "--- unauthenticated for comparison ---"
+          curl -s https://api.github.com/rate_limit | jq '{core: .resources.core}'

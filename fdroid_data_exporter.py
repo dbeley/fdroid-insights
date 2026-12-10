@@ -2,7 +2,8 @@ import json
 import logging
 import os
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
+from concurrent.futures import as_completed
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -31,7 +32,7 @@ MAX_UNEXPECTED_ERROR_RATIO = 0.01
 # ~4,000 repositories, which took hours when they were fetched one at a time.
 # 10 threads bring that down to a couple of minutes (the API serves >70 req/s).
 MAX_WORKERS = 10
-API_TIMEOUT_SECONDS = 30
+API_TIMEOUT_SECONDS = 15
 STATS_CACHE_FILE = "repository_stats_cache.json"
 
 # Statistics older than this are refreshed. A weekly run walks the whole
@@ -43,6 +44,12 @@ STATS_CACHE_TTL_DAYS = 7
 # re-dispatched run still has quota left: past that point apps keep their
 # cached statistics instead of the export failing or stalling.
 GITHUB_QUOTA_RESERVE = 200
+
+# Hard deadline for the lookup phase. Third-party APIs (GitLab, Codeberg) can
+# hang for the whole request timeout, which is how 800 lookups once took half
+# an hour: whatever is not fetched by then is published from the cache, and the
+# next run picks it up.
+MAX_FETCH_SECONDS = 420
 
 _thread_local = threading.local()
 
@@ -254,11 +261,29 @@ def main() -> None:
     )
 
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        for position, (key, stats) in enumerate(pool.map(_fetch, planned), 1):
-            if stats:
-                stats_cache.put(cache, key, stats, now=now)
-            if position % 100 == 0 or position == len(planned):
-                logger.info("[%s/%s] repositories refreshed", position, len(planned))
+        futures = {pool.submit(_fetch, job): job for job in planned}
+        refreshed = 0
+        try:
+            for future in as_completed(futures, timeout=MAX_FETCH_SECONDS):
+                key, stats = future.result()
+                refreshed += 1
+                if stats:
+                    stats_cache.put(cache, key, stats, now=now)
+                if refreshed % 100 == 0:
+                    logger.info(
+                        "[%s/%s] repositories refreshed", refreshed, len(planned)
+                    )
+        except FuturesTimeout:
+            logger.warning(
+                "Lookup deadline (%ss) reached: publishing %s of %s repositories, "
+                "the rest keeps its cached statistics.",
+                MAX_FETCH_SECONDS,
+                refreshed,
+                len(planned),
+            )
+            for future in futures:
+                future.cancel()
+        logger.info("[%s/%s] repositories refreshed", refreshed, len(planned))
 
     # Saved before the export is written: what was fetched is still valid.
     stats_cache.save(STATS_CACHE_FILE, cache)

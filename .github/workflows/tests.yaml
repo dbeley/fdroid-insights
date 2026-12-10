@@ -16,9 +16,7 @@ jobs:
           python-version: '3.10'
       - name: Install dependencies
         run: pip install requests pygithub python-gitlab pytest
-      - name: Probe the Actions token rate limit
-        run: |
-          curl -s -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-            https://api.github.com/rate_limit | jq '{core: .resources.core, graphql: .resources.graphql}'
+      - name: Probe GitHub API quota
+        run: python .github/probe_gh.py
       - name: Run tests
         run: pytest tests

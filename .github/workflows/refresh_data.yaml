@@ -17,10 +17,9 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    # Fail visibly after 90 minutes instead of being killed by the implicit
-    # 6-hour default: a cancelled job sends no notification and silently skips
-    # the publishing steps.
-    timeout-minutes: 90
+    # A full export is a few minutes of API calls: fail fast (and visibly,
+    # unlike a cancelled job) if it ever creeps back up.
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

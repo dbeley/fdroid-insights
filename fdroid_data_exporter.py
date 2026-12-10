@@ -13,6 +13,7 @@ from urllib3.util.retry import Retry
 import stats_cache
 from utils import (
     get_codeberg_repository_data,
+    get_core_rate_limit,
     get_github_repository_data,
     get_gitlab_repository_data,
 )
@@ -169,7 +170,7 @@ def _github_budget(planned: list[tuple]) -> list[tuple]:
     if not github_planned:
         return planned
     try:
-        core = _repository_apis()["github.com"].get_rate_limit().resources.core
+        core = get_core_rate_limit(_repository_apis()["github.com"])
     except Exception as error:  # noqa: BLE001
         logger.warning("Could not read the GitHub rate limit (%s).", error)
         return planned
@@ -193,17 +194,31 @@ def _github_budget(planned: list[tuple]) -> list[tuple]:
 def _fetch(job: tuple) -> tuple[str, dict]:
     key, repository_domain, repository_name = job
     apis = _repository_apis()
-    match repository_domain:
-        case "github.com":
-            stats = get_github_repository_data(apis["github.com"], repository_name)
-        case "gitlab.com":
-            stats = get_gitlab_repository_data(apis["gitlab.com"], repository_name)
-        case "invent.kde.org":
-            stats = get_gitlab_repository_data(apis["invent.kde.org"], repository_name)
-        case "codeberg.org":
-            stats = get_codeberg_repository_data(repository_name)
-        case _:
-            stats = {}
+    try:
+        match repository_domain:
+            case "github.com":
+                stats = get_github_repository_data(apis["github.com"], repository_name)
+            case "gitlab.com":
+                stats = get_gitlab_repository_data(apis["gitlab.com"], repository_name)
+            case "invent.kde.org":
+                stats = get_gitlab_repository_data(
+                    apis["invent.kde.org"], repository_name
+                )
+            case "codeberg.org":
+                stats = get_codeberg_repository_data(repository_name)
+            case _:
+                stats = {}
+    except Exception as error:
+        # One repository must never abort the whole export: the app keeps its
+        # cached statistics (or none) and the run goes on.
+        logger.warning(
+            "Skipping %s/%s: unexpected %s (%s)",
+            repository_domain,
+            repository_name,
+            type(error).__name__,
+            error,
+        )
+        return key, {}
     return key, stats
 
 

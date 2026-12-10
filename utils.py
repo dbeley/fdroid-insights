@@ -1,7 +1,5 @@
-import calendar
 import logging
 import requests
-import time
 from github import Github
 from gitlab import Gitlab
 from gitlab.exceptions import GitlabAuthenticationError
@@ -17,13 +15,14 @@ logger = logging.getLogger(__name__)
 # repository we cannot read (blocked, deleted, renamed, rate-limited...) is
 # skipped rather than aborting the whole export.
 
-# Waiting for a rate-limit reset can cost a full hour, per hit, with no upper
-# bound: that is what made the CI job run until it was killed by its timeout.
-# Sleep only for short windows, skip the repository otherwise.
-MAX_RATE_LIMIT_SLEEP_SECONDS = 300
+# Waiting for a rate-limit reset can cost a full hour, and one sleep per app
+# multiplies it by the size of the catalogue: on a rate limit the repository is
+# skipped instead (its cached statistics are kept), and the next run refreshes
+# it. The quota is also checked before the export starts (fdroid_data_exporter).
+_rate_limit_warned = False
 
 
-def _core_rate_limit(g: Github):
+def get_core_rate_limit(g: Github):
     """Return the REST rate limit, whatever the PyGithub version.
 
     PyGithub >= 2.6 exposes ``get_rate_limit().resources.core``; older versions
@@ -34,26 +33,18 @@ def _core_rate_limit(g: Github):
     return resources.core if resources is not None else rate_limit.core
 
 
-def _seconds_until_rate_limit_reset(g: Github) -> int:
-    core_rate_limit = _core_rate_limit(g)
-    reset_timestamp = calendar.timegm(core_rate_limit.reset.timetuple())
-    return reset_timestamp - calendar.timegm(time.gmtime()) + 10
-
-
 def _fetch_github_repo(g: Github, repository_name: str):
+    global _rate_limit_warned
     try:
         return g.get_repo(repository_name)
     except RateLimitExceededException:
-        sleep_time = _seconds_until_rate_limit_reset(g)
-        if sleep_time > MAX_RATE_LIMIT_SLEEP_SECONDS:
+        if not _rate_limit_warned:
+            _rate_limit_warned = True
             logger.warning(
-                f"Rate-limit detected, reset in {sleep_time} seconds: skipping "
-                f"{repository_name} instead of stalling the export."
+                "GitHub rate limit reached: skipping the remaining lookups, "
+                "the cached statistics are kept and the next run refreshes them."
             )
-            raise
-        logger.warning(f"Rate-limit detected, sleeping for {sleep_time} seconds.")
-        time.sleep(sleep_time)
-        return g.get_repo(repository_name)
+        raise
 
 
 def get_github_repository_data(g: Github, repository_name: str):
@@ -61,6 +52,10 @@ def get_github_repository_data(g: Github, repository_name: str):
         repo = _fetch_github_repo(g, repository_name)
     except UnknownObjectException:
         logger.warning(f"Repository {repository_name} was not found on Github.")
+        return {}
+    except RateLimitExceededException:
+        # Already logged once by _fetch_github_repo: stay quiet, the cached
+        # statistics are kept for the apps that cannot be refreshed.
         return {}
     except GithubException as e:
         # e.g. 451: repository access blocked after a DMCA takedown, 403:

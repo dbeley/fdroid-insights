@@ -7,7 +7,6 @@ failing repository must now be skipped instead.
 """
 
 import logging
-from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -19,6 +18,7 @@ from github.GithubException import (
 )
 from gitlab.exceptions import GitlabGetError
 
+import utils
 from utils import (
     get_codeberg_repository_data,
     get_github_repository_data,
@@ -68,54 +68,32 @@ def test_github_missing_repository_is_skipped():
     assert get_github_repository_data(g, "dbeley/does-not-exist") == {}
 
 
-def test_github_rate_limit_sleeps_then_retries():
+def test_github_rate_limit_is_skipped_without_sleeping(monkeypatch, caplog):
+    """Sleeping until the reset stalled the whole export for hours."""
+    monkeypatch.setattr(utils, "_rate_limit_warned", False)
     g = MagicMock()
-    reset = datetime.now(timezone.utc)
-    g.get_rate_limit.return_value = MagicMock(
-        resources=MagicMock(core=MagicMock(reset=reset))
-    )
-    g.get_repo.side_effect = [
-        RateLimitExceededException(403, {"message": "API rate limit exceeded"}, None),
-        MagicMock(stargazers_count=1, forks_count=2),
-    ]
-
-    with patch("utils.time.sleep") as sleep:
-        stats = get_github_repository_data(g, "dbeley/fdroid-insights")
-
-    assert sleep.called
-    assert stats == {"repository_stars_count": 1, "repository_forks_count": 2}
-
-
-def test_github_failure_after_rate_limit_sleep_is_skipped():
-    g = MagicMock()
-    reset = datetime.now(timezone.utc)
-    g.get_rate_limit.return_value = MagicMock(
-        resources=MagicMock(core=MagicMock(reset=reset))
-    )
     g.get_repo.side_effect = RateLimitExceededException(
         403, {"message": "API rate limit exceeded"}, None
     )
 
-    with patch("utils.time.sleep"):
+    with caplog.at_level(logging.WARNING):
         assert get_github_repository_data(g, "dbeley/fdroid-insights") == {}
 
+    assert "rate limit reached" in caplog.text
 
-def test_github_far_rate_limit_reset_is_skipped_without_sleeping(caplog):
-    """Waiting for a distant reset used to stall the export for hours."""
+
+def test_github_rate_limit_warns_only_once(monkeypatch, caplog):
+    monkeypatch.setattr(utils, "_rate_limit_warned", False)
     g = MagicMock()
-    reset = datetime.now(timezone.utc) + timedelta(hours=1)
-    g.get_rate_limit.return_value = MagicMock(
-        resources=MagicMock(core=MagicMock(reset=reset))
-    )
     g.get_repo.side_effect = RateLimitExceededException(
         403, {"message": "API rate limit exceeded"}, None
     )
 
-    with patch("utils.time.sleep") as sleep, caplog.at_level(logging.WARNING):
-        assert get_github_repository_data(g, "dbeley/fdroid-insights") == {}
+    with caplog.at_level(logging.WARNING):
+        for repo_name in ("a/b", "c/d", "e/f"):
+            assert get_github_repository_data(g, repo_name) == {}
 
-    assert not sleep.called
-    assert "skipping dbeley/fdroid-insights" in caplog.text
+    assert caplog.text.count("rate limit reached") == 1
 
 
 # --- Gitlab -----------------------------------------------------------------

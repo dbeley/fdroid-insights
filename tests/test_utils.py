@@ -204,9 +204,25 @@ def test_repositories_are_fetched_in_batches_of_100(monkeypatch):
         }
 
     monkeypatch.setattr(utils, "_query_github_batch", fake_batch)
+    monkeypatch.setattr(utils.time, "sleep", lambda seconds: None)
     names = [f"owner/repo{index}" for index in range(250)]
 
     stats = utils.get_github_repositories_data("token", names)
 
     assert [len(batch) for batch in batches] == [100, 100, 50]
     assert len(stats) == 250
+
+
+def test_secondary_rate_limit_pauses_then_retries(monkeypatch):
+    responses = [
+        graphql_response({"message": "You have exceeded a secondary rate limit."}, 403),
+        graphql_response({"data": {"r0": {"stargazerCount": 1, "forkCount": 0}}}),
+    ]
+    sleeps = []
+    monkeypatch.setattr(utils.time, "sleep", sleeps.append)
+    monkeypatch.setattr(utils.requests, "post", lambda url, **kwargs: responses.pop(0))
+
+    stats = utils._query_github_batch("token", ["a/b"])
+
+    assert stats == {"a/b": {"repository_stars_count": 1, "repository_forks_count": 0}}
+    assert sleeps == [utils.GITHUB_SECONDARY_LIMIT_PAUSE_SECONDS]

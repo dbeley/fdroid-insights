@@ -1,5 +1,7 @@
 import json
 import logging
+import time
+
 import requests
 from github import Github
 from gitlab import Gitlab
@@ -32,6 +34,12 @@ GITHUB_GRAPHQL_URL = "https://api.github.com/graphql"
 GITHUB_BATCH_SIZE = 100
 GITHUB_TIMEOUT_SECONDS = 20
 
+# GitHub also enforces a secondary rate limit on GraphQL (~2,000 points per
+# minute): batches are spaced out, and a 403 secondary limit pauses the run
+# instead of dropping the remaining repositories.
+GITHUB_BATCH_DELAY_SECONDS = 4
+GITHUB_SECONDARY_LIMIT_PAUSE_SECONDS = 30
+
 
 class GithubQuotaExhausted(Exception):
     """The GitHub API refused a request because of the rate limit."""
@@ -60,7 +68,9 @@ def _graphql_query(repository_names: list[str]) -> tuple[str, dict[str, str]]:
     return "query { " + " ".join(fields) + " }", aliases
 
 
-def _query_github_batch(token: str, repository_names: list[str]) -> dict[str, dict]:
+def _query_github_batch(
+    token: str, repository_names: list[str], allow_secondary_limit_retry: bool = True
+) -> dict[str, dict]:
     """Fetch one batch; repositories that cannot be read are simply absent."""
     query, aliases = _graphql_query(repository_names)
     response = requests.post(
@@ -74,9 +84,15 @@ def _query_github_batch(token: str, repository_names: list[str]) -> dict[str, di
         timeout=GITHUB_TIMEOUT_SECONDS,
     )
     if response.status_code in (401, 403):
-        raise GithubQuotaExhausted(
-            f"HTTP {response.status_code}: {response.text[:200]}"
-        )
+        message = response.text[:400]
+        if "secondary rate limit" in message and allow_secondary_limit_retry:
+            logger.warning(
+                "GitHub secondary rate limit reached, pausing %ss.",
+                GITHUB_SECONDARY_LIMIT_PAUSE_SECONDS,
+            )
+            time.sleep(GITHUB_SECONDARY_LIMIT_PAUSE_SECONDS)
+            return _query_github_batch(token, repository_names, False)
+        raise GithubQuotaExhausted(f"HTTP {response.status_code}: {message}")
     if response.status_code != 200:
         logger.warning(
             "GitHub GraphQL batch failed (HTTP %s), %s repositories not refreshed.",
@@ -106,6 +122,8 @@ def get_github_repositories_data(
     """Fetch the stats of many repositories with batched GraphQL queries."""
     stats = {}
     for start in range(0, len(repository_names), GITHUB_BATCH_SIZE):
+        if start:
+            time.sleep(GITHUB_BATCH_DELAY_SECONDS)
         end = start + GITHUB_BATCH_SIZE
         stats.update(_query_github_batch(token, repository_names[start:end]))
     return stats

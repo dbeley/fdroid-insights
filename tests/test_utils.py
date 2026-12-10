@@ -71,7 +71,9 @@ def test_github_missing_repository_is_skipped():
 def test_github_rate_limit_sleeps_then_retries():
     g = MagicMock()
     reset = datetime.now(timezone.utc)
-    g.get_rate_limit.return_value = MagicMock(core=MagicMock(reset=reset))
+    g.get_rate_limit.return_value = MagicMock(
+        resources=MagicMock(core=MagicMock(reset=reset))
+    )
     g.get_repo.side_effect = [
         RateLimitExceededException(403, {"message": "API rate limit exceeded"}, None),
         MagicMock(stargazers_count=1, forks_count=2),
@@ -87,7 +89,9 @@ def test_github_rate_limit_sleeps_then_retries():
 def test_github_failure_after_rate_limit_sleep_is_skipped():
     g = MagicMock()
     reset = datetime.now(timezone.utc)
-    g.get_rate_limit.return_value = MagicMock(core=MagicMock(reset=reset))
+    g.get_rate_limit.return_value = MagicMock(
+        resources=MagicMock(core=MagicMock(reset=reset))
+    )
     g.get_repo.side_effect = RateLimitExceededException(
         403, {"message": "API rate limit exceeded"}, None
     )
@@ -100,7 +104,9 @@ def test_github_far_rate_limit_reset_is_skipped_without_sleeping(caplog):
     """Waiting for a distant reset used to stall the export for hours."""
     g = MagicMock()
     reset = datetime.now(timezone.utc) + timedelta(hours=1)
-    g.get_rate_limit.return_value = MagicMock(core=MagicMock(reset=reset))
+    g.get_rate_limit.return_value = MagicMock(
+        resources=MagicMock(core=MagicMock(reset=reset))
+    )
     g.get_repo.side_effect = RateLimitExceededException(
         403, {"message": "API rate limit exceeded"}, None
     )

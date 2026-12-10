@@ -23,8 +23,19 @@ logger = logging.getLogger(__name__)
 MAX_RATE_LIMIT_SLEEP_SECONDS = 300
 
 
+def _core_rate_limit(g: Github):
+    """Return the REST rate limit, whatever the PyGithub version.
+
+    PyGithub >= 2.6 exposes ``get_rate_limit().resources.core``; older versions
+    had the ``core`` limit directly on the overview object.
+    """
+    rate_limit = g.get_rate_limit()
+    resources = getattr(rate_limit, "resources", None)
+    return resources.core if resources is not None else rate_limit.core
+
+
 def _seconds_until_rate_limit_reset(g: Github) -> int:
-    core_rate_limit = g.get_rate_limit().core
+    core_rate_limit = _core_rate_limit(g)
     reset_timestamp = calendar.timegm(core_rate_limit.reset.timetuple())
     return reset_timestamp - calendar.timegm(time.gmtime()) + 10
 
